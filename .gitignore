@@ -1,0 +1,17 @@
+# Compiled binaries and debug artifacts
+*.exe
+*.obj
+*.o
+*.pdb
+*.lib
+*.exp
+
+# Runtime logs and local user configuration
+*.log
+config.ini
+
+# Build / release staging outputs
+.zig-cache/
+zig-out/
+dist/
+*.zip
