@@ -91,6 +91,9 @@ typedef struct {
     bool off_on_shutdown;
     bool respect_manual_override;
     bool logging;
+    bool schedule_enabled;
+    int active_start_min;
+    int active_end_min;
     bool file_loaded;
     int invalid_lines;
 } service_config_t;
@@ -220,6 +223,101 @@ static bool parse_bool_value(const char *val, bool *out_bool) {
     return false;
 }
 
+static bool parse_hhmm(const char **p, int *out_min) {
+    const char *s = *p;
+    if (s[0] < '0' || s[0] > '9') {
+        return false;
+    }
+    int h = s[0] - '0';
+    s++;
+    if (s[0] >= '0' && s[0] <= '9') {
+        h = h * 10 + (s[0] - '0');
+        s++;
+    }
+    if (*s != ':') {
+        return false;
+    }
+    s++;
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9') {
+        return false;
+    }
+    int m = (s[0] - '0') * 10 + (s[1] - '0');
+    s += 2;
+
+    if (h == 24 && m == 0) {
+        *out_min = 0;
+        *p = s;
+        return true;
+    }
+    if (h > 23 || m > 59) {
+        return false;
+    }
+    *out_min = h * 60 + m;
+    *p = s;
+    return true;
+}
+
+static bool parse_active_hours_value(const char *val, bool *out_enabled, int *out_start_min, int *out_end_min) {
+    if (val[0] == '\0' ||
+        _stricmp(val, "always") == 0 ||
+        _stricmp(val, "all") == 0 ||
+        _stricmp(val, "24h") == 0 ||
+        _stricmp(val, "none") == 0 ||
+        _stricmp(val, "disabled") == 0) {
+        *out_enabled = false;
+        *out_start_min = 0;
+        *out_end_min = 0;
+        return true;
+    }
+
+    const char *p = val;
+    int start_min = 0;
+    int end_min = 0;
+    if (!parse_hhmm(&p, &start_min)) {
+        return false;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (*p != '-') {
+        return false;
+    }
+    p++;
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    if (!parse_hhmm(&p, &end_min)) {
+        return false;
+    }
+    if (*p != '\0') {
+        return false;
+    }
+
+    if (start_min == end_min) {
+        *out_enabled = false;
+        *out_start_min = 0;
+        *out_end_min = 0;
+    } else {
+        *out_enabled = true;
+        *out_start_min = start_min;
+        *out_end_min = end_min;
+    }
+    return true;
+}
+
+static void format_active_hours(const service_config_t *cfg, char *buf, size_t buf_size) {
+    if (!cfg->schedule_enabled) {
+        snprintf(buf, buf_size, "always");
+    } else {
+        snprintf(buf, buf_size, "%02d:%02d-%02d:%02d",
+                 cfg->active_start_min / 60, cfg->active_start_min % 60,
+                 cfg->active_end_min / 60, cfg->active_end_min % 60);
+    }
+    if (buf_size > 0) {
+        buf[buf_size - 1] = '\0';
+    }
+}
+
 static const char *level_label(int level) {
     switch (level) {
         case 0: return "0 (Off)";
@@ -237,6 +335,9 @@ static void init_default_config(service_config_t *cfg) {
     cfg->off_on_shutdown = true;
     cfg->respect_manual_override = true;
     cfg->logging = true;
+    cfg->schedule_enabled = false;
+    cfg->active_start_min = 0;
+    cfg->active_end_min = 0;
     cfg->file_loaded = false;
     cfg->invalid_lines = 0;
 }
@@ -327,6 +428,17 @@ static void load_config(service_config_t *cfg) {
                     bool b = cfg->logging;
                     if (parse_bool_value(val, &b)) cfg->logging = b;
                     else cfg->invalid_lines++;
+                } else if (_stricmp(key, "active_hours") == 0) {
+                    bool en = cfg->schedule_enabled;
+                    int s_min = cfg->active_start_min;
+                    int e_min = cfg->active_end_min;
+                    if (parse_active_hours_value(val, &en, &s_min, &e_min)) {
+                        cfg->schedule_enabled = en;
+                        cfg->active_start_min = s_min;
+                        cfg->active_end_min = e_min;
+                    } else {
+                        cfg->invalid_lines++;
+                    }
                 } else {
                     cfg->invalid_lines++;
                 }
@@ -860,7 +972,44 @@ static bool apply_level_verified(int target_level, bool use_edge_reset) {
     return false;
 }
 
-static int compute_live_target(const service_config_t *cfg, console_session_t *out_session, int *out_ac, int *out_disp, int *out_lid) {
+static bool evaluate_schedule(const service_config_t *cfg, DWORD *out_wait_ms) {
+    if (!cfg->schedule_enabled) {
+        if (out_wait_ms) *out_wait_ms = INFINITE;
+        return true;
+    }
+
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    int now_min = (int)st.wHour * 60 + (int)st.wMinute;
+    bool active;
+    if (cfg->active_start_min < cfg->active_end_min) {
+        active = (now_min >= cfg->active_start_min && now_min < cfg->active_end_min);
+    } else {
+        active = (now_min >= cfg->active_start_min || now_min < cfg->active_end_min);
+    }
+
+    if (out_wait_ms) {
+        int target_min = active ? cfg->active_end_min : cfg->active_start_min;
+        uint32_t now_ms =
+            ((uint32_t)st.wHour * 3600u + (uint32_t)st.wMinute * 60u + (uint32_t)st.wSecond) * 1000u +
+            (uint32_t)st.wMilliseconds;
+        uint32_t target_ms = (uint32_t)target_min * 60000u;
+        uint32_t delta_ms = (target_ms > now_ms)
+                          ? (target_ms - now_ms)
+                          : ((86400000u - now_ms) + target_ms);
+        /* +250 ms cushion so wakeup lands cleanly past HH:MM:00.000 */
+        *out_wait_ms = (DWORD)(delta_ms + 250u);
+    }
+    return active;
+}
+
+static int compute_live_target(const service_config_t *cfg,
+                               console_session_t *out_session,
+                               int *out_ac,
+                               int *out_disp,
+                               int *out_lid,
+                               bool *out_in_sched,
+                               DWORD *out_sched_wait_ms) {
     int ac_notif = -1;
     int disp_on = 1;
     int lid_open = 1;
@@ -884,13 +1033,20 @@ static int compute_live_target(const service_config_t *cfg, console_session_t *o
     bool blocked_by_lid = (lid_open == 0);
     bool blocked_by_display = (cfg->off_on_display_off && disp_on == 0);
     bool blocked_by_lock = (cfg->off_on_lock && !sess.is_unlocked);
-    if (blocked_by_lid || blocked_by_display || blocked_by_lock) {
+    bool blocked_non_sched = (blocked_by_lid || blocked_by_display || blocked_by_lock);
+
+    DWORD sched_wait = INFINITE;
+    bool in_sched = evaluate_schedule(cfg, blocked_non_sched ? NULL : &sched_wait);
+    if (out_in_sched) *out_in_sched = in_sched;
+    if (out_sched_wait_ms) *out_sched_wait_ms = sched_wait;
+
+    if (blocked_non_sched || !in_sched) {
         return 0;
     }
     return (ac_online == 1) ? cfg->ac_level : cfg->battery_level;
 }
 
-static void sync_backlight_once(void) {
+static DWORD sync_backlight_once(void) {
     static service_config_t s_cfg;
     static bool s_cfgInitialized = false;
     static bool s_hasLastPolicy = false;
@@ -898,6 +1054,7 @@ static void sync_backlight_once(void) {
     static int s_lastDisp = -1;
     static int s_lastLid = -1;
     static bool s_lastUnlocked = false;
+    static bool s_lastInSchedule = true;
     static DWORD s_lastSid = 0xFFFFFFFFu;
     static LONGLONG s_lastLogonTime = 0;
     static uint64_t s_syncedOnGen = 0;
@@ -914,10 +1071,12 @@ static void sync_backlight_once(void) {
         InterlockedExchange(&g_loggingEnabled, s_cfg.logging ? 1 : 0);
         InterlockedExchange(&g_offOnDisplayOff, s_cfg.off_on_display_off ? 1 : 0);
         InterlockedExchange(&g_offOnShutdown, s_cfg.off_on_shutdown ? 1 : 0);
+        char sched_str[24];
+        format_active_hours(&s_cfg, sched_str, sizeof(sched_str));
         write_log("INFO",
-                  "Config %s (ac=%d, batt=%d, off_lock=%d, off_disp=%d, off_shut=%d, manual=%d, log=%d, invalid=%d).",
+                  "Config %s (ac=%d, batt=%d, hours=%s, off_lock=%d, off_disp=%d, off_shut=%d, manual=%d, log=%d, invalid=%d).",
                   s_cfg.file_loaded ? "loaded" : "defaults",
-                  s_cfg.ac_level, s_cfg.battery_level,
+                  s_cfg.ac_level, s_cfg.battery_level, sched_str,
                   s_cfg.off_on_lock ? 1 : 0, s_cfg.off_on_display_off ? 1 : 0,
                   s_cfg.off_on_shutdown ? 1 : 0, s_cfg.respect_manual_override ? 1 : 0,
                   s_cfg.logging ? 1 : 0, s_cfg.invalid_lines);
@@ -927,14 +1086,18 @@ static void sync_backlight_once(void) {
     }
 
     if (!wait_lenovo_subsystem_ready(15000)) {
-        return;
+        DWORD fallback_wait = INFINITE;
+        (void)evaluate_schedule(&s_cfg, &fallback_wait);
+        return fallback_wait;
     }
 
     console_session_t sess;
     int ac_online = 0;
     int disp_on = 1;
     int lid_open = 1;
-    int target = compute_live_target(&s_cfg, &sess, &ac_online, &disp_on, &lid_open);
+    bool in_sched = true;
+    DWORD sched_wait_ms = INFINITE;
+    int target = compute_live_target(&s_cfg, &sess, &ac_online, &disp_on, &lid_open, &in_sched, &sched_wait_ms);
 
     EnterCriticalSection(&g_stateCs);
     if (sess.session_id != s_lastSid || sess.logon_time != s_lastLogonTime) {
@@ -952,15 +1115,17 @@ static void sync_backlight_once(void) {
     /* Preserve manual Fn+Space overrides across non-policy wakeups (e.g., 1% battery ticks) */
     int disp_input = s_cfg.off_on_display_off ? disp_on : 1;
     bool lock_input = s_cfg.off_on_lock ? sess.is_unlocked : true;
+    bool sched_input = s_cfg.schedule_enabled ? in_sched : true;
     if (s_cfg.respect_manual_override &&
         s_hasLastPolicy &&
         ac_online == s_lastAc &&
         disp_input == s_lastDisp &&
         lid_open == s_lastLid &&
         lock_input == s_lastUnlocked &&
+        sched_input == s_lastInSchedule &&
         sess.session_id == s_lastSid &&
         (target == 0 || !need_on_edge)) {
-        return;
+        return sched_wait_ms;
     }
 
     if (target > 0 && check_hk && sess.has_console && sess.user_name[0] != L'\0') {
@@ -969,16 +1134,17 @@ static void sync_backlight_once(void) {
         g_checkHotkeyClient = 0;
         cur_gen = g_epochGen;
         LeaveCriticalSection(&g_stateCs);
-        target = compute_live_target(&s_cfg, &sess, &ac_online, &disp_on, &lid_open);
+        target = compute_live_target(&s_cfg, &sess, &ac_online, &disp_on, &lid_open, &in_sched, &sched_wait_ms);
         disp_input = s_cfg.off_on_display_off ? disp_on : 1;
         lock_input = s_cfg.off_on_lock ? sess.is_unlocked : true;
+        sched_input = s_cfg.schedule_enabled ? in_sched : true;
         need_on_edge = (s_syncedOnGen != cur_gen);
     }
 
     kbd_hw_state_t hw;
     if (!kbd_read_hw(&hw)) {
         write_log("ERROR", "Failed to read current backlight state from %ls.", PM_DRIVER_PATH);
-        return;
+        return sched_wait_ms;
     }
     if (hw.max_level >= 1 && target > hw.max_level) {
         target = hw.max_level;
@@ -990,9 +1156,10 @@ static void sync_backlight_once(void) {
         s_lastDisp = disp_input;
         s_lastLid = lid_open;
         s_lastUnlocked = lock_input;
+        s_lastInSchedule = sched_input;
         s_lastSid = sess.session_id;
         s_lastLogonTime = sess.logon_time;
-        return;
+        return sched_wait_ms;
     }
 
     char user_utf8[256];
@@ -1000,8 +1167,8 @@ static void sync_backlight_once(void) {
     if (WideCharToMultiByte(CP_UTF8, 0, sess.user_name, -1, user_utf8, sizeof(user_utf8), NULL, NULL) <= 0) {
         user_utf8[0] = '\0';
     }
-    write_log("INFO", "Transitioning %d -> %d (AC=%d, Disp=%d, Lid=%d, Sid=%lu, Unlocked=%d, User='%s', NeedEdge=%d).",
-              hw.current_level, target, ac_online, disp_on, lid_open, sess.session_id,
+    write_log("INFO", "Transitioning %d -> %d (AC=%d, Disp=%d, Lid=%d, Sched=%d, Sid=%lu, Unlocked=%d, User='%s', NeedEdge=%d).",
+              hw.current_level, target, ac_online, disp_on, lid_open, in_sched ? 1 : 0, sess.session_id,
               sess.is_unlocked ? 1 : 0, user_utf8, need_on_edge ? 1 : 0);
 
     bool use_edge = (target > 0) && (need_on_edge || hw.current_level == target);
@@ -1011,6 +1178,7 @@ static void sync_backlight_once(void) {
         s_lastDisp = disp_input;
         s_lastLid = lid_open;
         s_lastUnlocked = lock_input;
+        s_lastInSchedule = sched_input;
         s_lastSid = sess.session_id;
         s_lastLogonTime = sess.logon_time;
         if (target > 0) {
@@ -1021,7 +1189,8 @@ static void sync_backlight_once(void) {
     }
 
     /* Re-check live state in case an event or epoch invalidation landed mid-edge transition */
-    int latest_target = compute_live_target(&s_cfg, NULL, NULL, NULL, NULL);
+    DWORD post_wait_ms = INFINITE;
+    int latest_target = compute_live_target(&s_cfg, NULL, NULL, NULL, NULL, NULL, &post_wait_ms);
     if (hw.max_level >= 1 && latest_target > hw.max_level) {
         latest_target = hw.max_level;
     }
@@ -1036,19 +1205,21 @@ static void sync_backlight_once(void) {
                   target, latest_target, (unsigned long long)cur_gen, (unsigned long long)latest_gen);
         if (wake_evt) SetEvent(wake_evt);
     }
+    return post_wait_ms;
 }
 
 static DWORD WINAPI worker_thread_proc(LPVOID lpParam) {
     (void)lpParam;
     HANDLE waits[2] = { g_stopEvent, g_wakeEvent };
+    DWORD wait_ms = INFINITE;
 
     for (;;) {
-        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, INFINITE);
+        DWORD wr = WaitForMultipleObjects(2, waits, FALSE, wait_ms);
         if (wr == WAIT_OBJECT_0 || InterlockedCompareExchange(&g_stopping, 0, 0) != 0) {
             break;
         }
-        if (wr == WAIT_OBJECT_0 + 1) {
-            sync_backlight_once();
+        if (wr == WAIT_OBJECT_0 + 1 || wr == WAIT_TIMEOUT) {
+            wait_ms = sync_backlight_once();
         } else {
             break;
         }
@@ -1316,8 +1487,17 @@ static void print_config_summary(const service_config_t *cfg) {
         printf(" [%d invalid line(s) ignored]", cfg->invalid_lines);
     }
     printf("\n");
-    printf("  ac_level=%s, battery_level=%s\n",
-           level_label(cfg->ac_level), level_label(cfg->battery_level));
+    char sched_str[24];
+    format_active_hours(cfg, sched_str, sizeof(sched_str));
+    if (cfg->schedule_enabled) {
+        bool active_now = evaluate_schedule(cfg, NULL);
+        printf("  ac_level=%s, battery_level=%s, active_hours=%s (%s)\n",
+               level_label(cfg->ac_level), level_label(cfg->battery_level),
+               sched_str, active_now ? "currently active" : "currently outside window -> off");
+    } else {
+        printf("  ac_level=%s, battery_level=%s, active_hours=%s\n",
+               level_label(cfg->ac_level), level_label(cfg->battery_level), sched_str);
+    }
     printf("  off_on_lock=%s, off_on_display_off=%s, off_on_shutdown=%s\n",
            cfg->off_on_lock ? "true" : "false",
            cfg->off_on_display_off ? "true" : "false",

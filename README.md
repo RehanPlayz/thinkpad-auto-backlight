@@ -10,6 +10,7 @@ I built this because I use my ThinkPad at night while plugged in, and neither Wi
 - **Off when you don't need it:** Automatically turns the backlight **Off** when you unplug onto battery, when the screen turns off, when you close the lid (including in Lenovo Vantage Cleaning Mode or "Do nothing" lid-close mode), or when shutting down.
 - **Instant & silent:** Runs in the background with no console windows, no Lenovo Vantage required, ~1.4 MB of RAM, and 0% idle CPU.
 - **Respects manual changes:** If you tap `Fn + Space` to dim or turn off the backlight while working, it leaves your choice alone until a real power, display-off, or lid change happens.
+- **Optional night-only schedule:** If you work in a bright room during the day, you can optionally limit automatic backlighting to specific hours (like `18:00-07:00`) in `config.ini`.
 - **Reliable across boots & sleep:** Works consistently after cold boots, Fast Startup, Modern Standby, and hibernation without arbitrary startup delays.
 
 ## Compatibility
@@ -56,6 +57,7 @@ You don't need a config file unless you want to change the defaults (AC = High, 
 | :--- | :--- | :--- | :--- |
 | `ac_level` | `0`/`off`, `1`/`low`, `2`/`high` | `2` | Backlight brightness while plugged in |
 | `battery_level` | `0`/`off`, `1`/`low`, `2`/`high` | `0` | Backlight brightness on battery |
+| `active_hours` | `always` or `HH:MM-HH:MM` | `always` | Optional 24-hour local time window (e.g., `18:00-07:00` for night-only) |
 | `off_on_lock` | `true`, `false` | `false` | Turn off immediately on `Win + L` instead of waiting for the display to turn off |
 | `off_on_display_off` | `true`, `false` | `true` | Turn off when the screen powers off or enters Modern Standby |
 | `off_on_shutdown` | `true`, `false` | `true` | Turn off during shutdown or restart |
@@ -97,7 +99,7 @@ thinkpad_backlight_svc.exe --help          Show usage help
 ## How It Works
 
 - **Direct driver I/O (`\\.\IBMPmDrv`):** Talks directly to Lenovo's inbox Power Management driver (`ibmpmdrv.sys`) using `DeviceIoControl` (`MLCG`/`MLCS` IOCTLs, with `KBAG`/`KBAS` fallback for older ThinkPads). The device handle is opened and closed per call so driver updates through Windows Update never require a reboot.
-- **Event-driven Windows Service (`0%` idle CPU):** Registers with Windows Service Control Manager (`RegisterServiceCtrlHandlerExW`) and subscribes to `GUID_ACDC_POWER_SOURCE`, `GUID_CONSOLE_DISPLAY_STATE`, and `GUID_LIDSWITCH_STATE_CHANGE` via `RegisterPowerSettingNotification`, alongside session and shutdown controls. A single worker thread waits on an auto-reset event with zero background polling.
+- **Event-driven Windows Service (`0%` idle CPU):** Registers with Windows Service Control Manager (`RegisterServiceCtrlHandlerExW`) and subscribes to `GUID_ACDC_POWER_SOURCE`, `GUID_CONSOLE_DISPLAY_STATE`, and `GUID_LIDSWITCH_STATE_CHANGE` via `RegisterPowerSettingNotification`, alongside session and shutdown controls. A single worker thread waits on an auto-reset event with zero background polling (and when `active_hours` is configured, sleeps directly until the exact next `HH:MM` boundary—or `INFINITE` while the screen/lid is off).
 - **Boot & wake synchronization:** On boot and resume from sleep or Fast Startup (`S4`), the service waits for `IBMPMSVC`, `TPHKLOAD`, and `MLCG` hardware readiness (`PhysicalPresence && CurrentEnableState`) with a brief `350 ms` early-boot/resume settle, then applies and readback-verifies a `0 -> target` hardware transition once per boot/wake/display-off epoch so the embedded controller stays in sync with the ACPI backlight state.
 - **Hardened install permissions:** Because the service runs as `LocalSystem`, `-Action Install` verifies that the target directory is not a system root or reparse point (junction/symlink), disables inherited `C:\ProgramData` user-write permissions, and locks the folder ACL to `SYSTEM` + `Administrators` (`FullControl`) and `Users` (`ReadAndExecute`).
 
