@@ -43,6 +43,9 @@
 #ifndef WTS_SESSIONSTATE_UNKNOWN
 #define WTS_SESSIONSTATE_UNKNOWN (-1)
 #endif
+#ifndef PBT_APMRESUMECRITICAL
+#define PBT_APMRESUMECRITICAL 0x0006
+#endif
 
 _Static_assert(sizeof(WTSINFOEXW) == 232, "Unexpected WTSINFOEXW layout");
 
@@ -130,6 +133,8 @@ static int g_reloadConfig = 1;
 static ULONGLONG g_lastResumeTick = 0;
 static ULONGLONG g_lastEdgeSyncFt = 0;
 static uint64_t g_edgeInvalidateGen = 0;
+static int g_inSuspend = 0;
+static ULONGLONG g_suspendFt = 0;
 
 static wchar_t g_logPath[MAX_PATH];
 static wchar_t g_oldLogPath[MAX_PATH];
@@ -865,6 +870,35 @@ static bool wait_lenovo_subsystem_ready(DWORD timeout_ms) {
 
     if (g_csInitialized) {
         EnterCriticalSection(&g_stateCs);
+        int in_suspend = g_inSuspend;
+        ULONGLONG suspend_ft = g_suspendFt;
+        LeaveCriticalSection(&g_stateCs);
+
+        /* If we thawed from S3/S4 (>30 s wall-clock since PBT_APMSUSPEND) and woke before
+         * SCM delivered PBT_APMRESUMEAUTOMATIC, wait briefly for it (with auto-clear fallback). */
+        if (in_suspend != 0 && suspend_ft != 0) {
+            ULONGLONG now_ft = now_filetime_u64();
+            if (now_ft > suspend_ft && (now_ft - suspend_ft) > 300000000ULL) {
+                for (int w = 0; w < 15; w++) {
+                    if (!sleep_interruptible_ms(100)) {
+                        return false;
+                    }
+                    EnterCriticalSection(&g_stateCs);
+                    in_suspend = g_inSuspend;
+                    LeaveCriticalSection(&g_stateCs);
+                    if (in_suspend == 0) {
+                        break;
+                    }
+                }
+                if (in_suspend != 0) {
+                    EnterCriticalSection(&g_stateCs);
+                    g_inSuspend = 0;
+                    LeaveCriticalSection(&g_stateCs);
+                }
+            }
+        }
+
+        EnterCriticalSection(&g_stateCs);
         ULONGLONG resume_tick = g_lastResumeTick;
         LeaveCriticalSection(&g_stateCs);
 
@@ -1021,11 +1055,13 @@ static int compute_live_target(const service_config_t *cfg,
     int ac_notif = -1;
     int disp_on = 1;
     int lid_open = 1;
+    int in_suspend = 0;
 
     EnterCriticalSection(&g_stateCs);
     ac_notif = g_acFromNotification;
     disp_on = g_displayOn;
     lid_open = g_lidOpen;
+    in_suspend = g_inSuspend;
     LeaveCriticalSection(&g_stateCs);
 
     int ac_os = query_ac_from_os(true);
@@ -1038,10 +1074,11 @@ static int compute_live_target(const service_config_t *cfg,
     if (out_disp) *out_disp = disp_on;
     if (out_lid) *out_lid = lid_open;
 
+    bool blocked_by_suspend = (in_suspend != 0);
     bool blocked_by_lid = (lid_open == 0);
     bool blocked_by_display = (cfg->off_on_display_off && disp_on == 0);
     bool blocked_by_lock = (cfg->off_on_lock && !sess.is_unlocked);
-    bool blocked_non_sched = (blocked_by_lid || blocked_by_display || blocked_by_lock);
+    bool blocked_non_sched = (blocked_by_suspend || blocked_by_lid || blocked_by_display || blocked_by_lock);
 
     DWORD sched_wait = INFINITE;
     bool in_sched = evaluate_schedule(cfg, blocked_non_sched ? NULL : &sched_wait);
@@ -1365,13 +1402,24 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
         case SERVICE_CONTROL_POWEREVENT:
             if (dwEventType == PBT_APMSUSPEND) {
                 EnterCriticalSection(&g_stateCs);
+                g_inSuspend = 1;
+                g_suspendFt = now_filetime_u64();
                 g_epochGen++;
                 g_edgeInvalidateGen++;
                 g_lastEdgeSyncFt = 0;
                 LeaveCriticalSection(&g_stateCs);
-            } else if (dwEventType == PBT_APMRESUMEAUTOMATIC || dwEventType == PBT_APMRESUMESUSPEND) {
+                if (InterlockedCompareExchange(&g_offOnShutdown, 1, 1) != 0 ||
+                    InterlockedCompareExchange(&g_offOnDisplayOff, 1, 1) != 0) {
+                    if (kbd_write_hw(0)) {
+                        write_log("INFO", "Turned backlight Off (0) on system suspend/shutdown.");
+                    }
+                }
+            } else if (dwEventType == PBT_APMRESUMEAUTOMATIC ||
+                       dwEventType == PBT_APMRESUMESUSPEND ||
+                       dwEventType == PBT_APMRESUMECRITICAL) {
                 EnterCriticalSection(&g_stateCs);
-                if (dwEventType == PBT_APMRESUMEAUTOMATIC) {
+                g_inSuspend = 0;
+                if (dwEventType == PBT_APMRESUMEAUTOMATIC || dwEventType == PBT_APMRESUMECRITICAL) {
                     g_lastResumeTick = GetTickCount64();
                     g_epochGen++;
                 }
