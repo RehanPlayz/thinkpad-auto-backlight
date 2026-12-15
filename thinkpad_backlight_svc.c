@@ -128,6 +128,8 @@ static int g_pendingLogonUnlock = 0;
 static int g_explicitLockSeen = 0;
 static int g_reloadConfig = 1;
 static ULONGLONG g_lastResumeTick = 0;
+static ULONGLONG g_lastEdgeSyncFt = 0;
+static uint64_t g_edgeInvalidateGen = 0;
 
 static wchar_t g_logPath[MAX_PATH];
 static wchar_t g_oldLogPath[MAX_PATH];
@@ -669,6 +671,12 @@ static ULONGLONG filetime_to_u64(FILETIME ft) {
     return ui.QuadPart;
 }
 
+static ULONGLONG now_filetime_u64(void) {
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    return filetime_to_u64(ft);
+}
+
 static bool check_process_in_session(const wchar_t *exe_name, DWORD session_id, ULONGLONG *out_age_ms) {
     if (out_age_ms) {
         *out_age_ms = 0;
@@ -1150,7 +1158,28 @@ static DWORD sync_backlight_once(void) {
         target = hw.max_level;
     }
 
-    if (hw.current_level == target && (target == 0 || !need_on_edge)) {
+    /* Avoid a redundant 2->0->2 blink when a staggered wake callback (e.g. PBT_APMRESUMEAUTOMATIC
+     * arriving ~0.8 s after GUID_CONSOLE_DISPLAY_STATE=1 on Fast Startup) bumps g_epochGen right
+     * after we already completed a verified 0->target edge in this same awake window. */
+    bool recent_edge_ok = false;
+    if (target > 0 && need_on_edge) {
+        EnterCriticalSection(&g_stateCs);
+        ULONGLONG edge_ft = g_lastEdgeSyncFt;
+        LeaveCriticalSection(&g_stateCs);
+        ULONGLONG now_ft = now_filetime_u64();
+        if (edge_ft != 0 && now_ft >= edge_ft && (now_ft - edge_ft) < 50000000ULL) {
+            recent_edge_ok = true;
+        }
+    }
+
+    if (hw.current_level == target && (target == 0 || !need_on_edge || recent_edge_ok)) {
+        if (target == 0) {
+            EnterCriticalSection(&g_stateCs);
+            g_lastEdgeSyncFt = 0;
+            LeaveCriticalSection(&g_stateCs);
+        } else if (recent_edge_ok) {
+            s_syncedOnGen = cur_gen;
+        }
         s_hasLastPolicy = true;
         s_lastAc = ac_online;
         s_lastDisp = disp_input;
@@ -1172,6 +1201,12 @@ static DWORD sync_backlight_once(void) {
               sess.is_unlocked ? 1 : 0, user_utf8, need_on_edge ? 1 : 0);
 
     bool use_edge = (target > 0) && (need_on_edge || hw.current_level == target);
+    uint64_t inv_before = 0;
+    if (use_edge) {
+        EnterCriticalSection(&g_stateCs);
+        inv_before = g_edgeInvalidateGen;
+        LeaveCriticalSection(&g_stateCs);
+    }
     if (apply_level_verified(target, use_edge)) {
         s_hasLastPolicy = true;
         s_lastAc = ac_online;
@@ -1181,9 +1216,16 @@ static DWORD sync_backlight_once(void) {
         s_lastInSchedule = sched_input;
         s_lastSid = sess.session_id;
         s_lastLogonTime = sess.logon_time;
+        EnterCriticalSection(&g_stateCs);
         if (target > 0) {
             s_syncedOnGen = cur_gen;
+            if (use_edge && g_edgeInvalidateGen == inv_before) {
+                g_lastEdgeSyncFt = now_filetime_u64();
+            }
+        } else {
+            g_lastEdgeSyncFt = 0;
         }
+        LeaveCriticalSection(&g_stateCs);
     } else {
         write_log("ERROR", "Failed to apply backlight target %d.", target);
     }
@@ -1270,6 +1312,8 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
             EnterCriticalSection(&g_stateCs);
             g_reloadConfig = 1;
             g_epochGen++;
+            g_edgeInvalidateGen++;
+            g_lastEdgeSyncFt = 0;
             if (g_wakeEvent) SetEvent(g_wakeEvent);
             LeaveCriticalSection(&g_stateCs);
             return NO_ERROR;
@@ -1319,12 +1363,18 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
             return NO_ERROR;
 
         case SERVICE_CONTROL_POWEREVENT:
-            if (dwEventType == PBT_APMRESUMEAUTOMATIC || dwEventType == PBT_APMRESUMESUSPEND) {
+            if (dwEventType == PBT_APMSUSPEND) {
+                EnterCriticalSection(&g_stateCs);
+                g_epochGen++;
+                g_edgeInvalidateGen++;
+                g_lastEdgeSyncFt = 0;
+                LeaveCriticalSection(&g_stateCs);
+            } else if (dwEventType == PBT_APMRESUMEAUTOMATIC || dwEventType == PBT_APMRESUMESUSPEND) {
                 EnterCriticalSection(&g_stateCs);
                 if (dwEventType == PBT_APMRESUMEAUTOMATIC) {
                     g_lastResumeTick = GetTickCount64();
+                    g_epochGen++;
                 }
-                g_epochGen++;
                 if (g_wakeEvent) SetEvent(g_wakeEvent);
                 LeaveCriticalSection(&g_stateCs);
             } else if (dwEventType == PBT_APMPOWERSTATUSCHANGE) {
@@ -1349,6 +1399,8 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
                         int prev_disp = g_displayOn;
                         if (val == 0u) {
                             g_displayOn = 0;
+                            g_edgeInvalidateGen++;
+                            g_lastEdgeSyncFt = 0;
                             if (track_disp) {
                                 g_epochGen++;
                             }
@@ -1364,6 +1416,8 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
                         int prev_lid = g_lidOpen;
                         if (val == 0u) {
                             g_lidOpen = 0;
+                            g_edgeInvalidateGen++;
+                            g_lastEdgeSyncFt = 0;
                             g_epochGen++;
                         } else {
                             g_lidOpen = 1;
