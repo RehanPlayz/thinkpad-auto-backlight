@@ -23,10 +23,10 @@ I built this because I use my ThinkPad at night while plugged in, and neither Wi
 
 ### Option 1: Install from a Release (Easiest)
 
-1. Download and extract the latest `thinkpad-auto-backlight-*-windows-x64.zip` from [Releases](../../releases).
+1. Download and extract the latest `thinkpad-auto-backlight-*-windows-x64.zip` from [Releases](https://github.com/RehanPlayz/thinkpad-auto-backlight/releases).
 2. Right-click the Start menu, open **Terminal (Admin)** or **PowerShell (Admin)**, `cd` into the extracted folder, and run:
    ```powershell
-   .\Manage-ThinkPadBacklightService.ps1 -Action Install
+   powershell -ExecutionPolicy Bypass -File .\Manage-ThinkPadBacklightService.ps1 -Action Install
    ```
 
 That's it. It installs to `C:\ProgramData\ThinkPadBacklight`, registers and starts the `ThinkPadBacklightSvc` service (`Automatic` startup), and turns your backlight on immediately if you're plugged in.
@@ -50,7 +50,7 @@ cd thinkpad-auto-backlight
 
 You don't need a config file unless you want to change the defaults (AC = High, Battery = Off, stays on at lock screen until the display turns off).
 
-1. Copy `config.example.ini` to `C:\ProgramData\ThinkPadBacklight\config.ini`.
+1. From an **Administrator** prompt/editor, copy `config.example.ini` to `C:\ProgramData\ThinkPadBacklight\config.ini`.
 2. Edit any setting under `[backlight]`:
 
 | Setting | Options | Default | What it does |
@@ -60,8 +60,8 @@ You don't need a config file unless you want to change the defaults (AC = High, 
 | `active_hours` | `always` or `HH:MM-HH:MM` | `always` | Optional 24-hour local time window (e.g., `18:00-07:00` for night-only) |
 | `off_on_lock` | `true`, `false` | `false` | Turn off immediately on `Win + L` instead of waiting for the display to turn off |
 | `off_on_display_off` | `true`, `false` | `true` | Turn off when the screen powers off or enters Modern Standby |
-| `off_on_shutdown` | `true`, `false` | `true` | Turn off during shutdown or restart |
-| `respect_manual_override` | `true`, `false` | `true` | Keep manual `Fn + Space` changes until a real power/display/lid event |
+| `off_on_shutdown` | `true`, `false` | `true` | Turn off during shutdown, restart, or Fast Startup (Fast Startup also honors `off_on_display_off`) |
+| `respect_manual_override` | `true`, `false` | `true` | Keep manual `Fn + Space` changes until a real power, display, lid, lock, schedule, or session event |
 | `logging` | `true`, `false` | `true` | Keep a tiny rotating log file (`64 KB` max + 1 backup) |
 
 3. Apply your changes without restarting the service (run as Administrator):

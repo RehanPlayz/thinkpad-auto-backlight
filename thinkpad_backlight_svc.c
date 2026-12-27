@@ -46,6 +46,12 @@
 #ifndef PBT_APMRESUMECRITICAL
 #define PBT_APMRESUMECRITICAL 0x0006
 #endif
+#ifndef SERVICE_ACCEPT_TIMECHANGE
+#define SERVICE_ACCEPT_TIMECHANGE 0x00000200
+#endif
+#ifndef SERVICE_CONTROL_TIMECHANGE
+#define SERVICE_CONTROL_TIMECHANGE 0x00000010
+#endif
 
 _Static_assert(sizeof(WTSINFOEXW) == 232, "Unexpected WTSINFOEXW layout");
 
@@ -113,13 +119,17 @@ static HANDLE g_workerThread = NULL;
 
 static CRITICAL_SECTION g_stateCs;
 static CRITICAL_SECTION g_logCs;
+static CRITICAL_SECTION g_hwCs;
+static CRITICAL_SECTION g_statusCs;
 static bool g_csInitialized = false;
+static bool g_reportedStopped = false;
 
 static volatile LONG g_stopping = 0;
 static volatile LONG g_turnOffOnExit = 0;
 static volatile LONG g_loggingEnabled = 1;
 static volatile LONG g_offOnDisplayOff = 1;
 static volatile LONG g_offOnShutdown = 1;
+static volatile LONG g_inSuspendFlag = 0;
 
 /* Shared state protected by g_stateCs */
 static int g_acFromNotification = -1; /* -1 = unset/refresh, 1 = AC, 0 = Battery */
@@ -130,11 +140,13 @@ static int g_checkHotkeyClient = 1;
 static int g_pendingLogonUnlock = 0;
 static int g_explicitLockSeen = 0;
 static int g_reloadConfig = 1;
+static int g_refreshPowerSettings = 0;
 static ULONGLONG g_lastResumeTick = 0;
-static ULONGLONG g_lastEdgeSyncFt = 0;
+static ULONGLONG g_lastEdgeSyncTick = 0;
 static uint64_t g_edgeInvalidateGen = 0;
 static int g_inSuspend = 0;
-static ULONGLONG g_suspendFt = 0;
+static ULONGLONG g_suspendTick = 0;
+static ULONGLONG g_suspendUnbiasedMs = 0;
 
 static wchar_t g_logPath[MAX_PATH];
 static wchar_t g_oldLogPath[MAX_PATH];
@@ -500,7 +512,7 @@ static void write_log(const char *level, const char *fmt, ...) {
         }
     }
 
-    HANDLE hFile = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+    HANDLE hFile = CreateFileW(g_logPath, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_DELETE,
                                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile != INVALID_HANDLE_VALUE) {
         DWORD written = 0;
@@ -553,14 +565,9 @@ static bool send_pm_ioctl(HANDLE hDev, DWORD code, uint32_t in_val, uint32_t *ou
     return true;
 }
 
-static bool kbd_read_hw(kbd_hw_state_t *out) {
+static bool kbd_read_hw_on_handle(HANDLE hDev, kbd_hw_state_t *out) {
     memset(out, 0, sizeof(*out));
     out->current_level = -1;
-
-    HANDLE hDev = open_pm_driver();
-    if (hDev == INVALID_HANDLE_VALUE) {
-        return false;
-    }
 
     uint32_t raw = 0;
     if (send_pm_ioctl(hDev, IOCTL_MLCG, 0u, &raw)) {
@@ -576,7 +583,6 @@ static bool kbd_read_hw(kbd_hw_state_t *out) {
             out->thinklight = (raw & 0xF0u) >> 4;
             out->max_level = (int)((raw & 0xF00u) >> 8);
             out->cyclemode = (raw & 0x01000000u) >> 21;
-            CloseHandle(hDev);
             return true;
         }
     }
@@ -593,13 +599,25 @@ static bool kbd_read_hw(kbd_hw_state_t *out) {
             out->enabled = sw_ctrl;
             out->current_level = (int)(kbag & 0xFFu);
             out->max_level = (int)((kbag >> 8) & 0xFFu);
-            CloseHandle(hDev);
             return true;
         }
     }
 
-    CloseHandle(hDev);
     return false;
+}
+
+static bool kbd_read_hw(kbd_hw_state_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->current_level = -1;
+
+    HANDLE hDev = open_pm_driver();
+    if (hDev == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+
+    bool ok = kbd_read_hw_on_handle(hDev, out);
+    CloseHandle(hDev);
+    return ok;
 }
 
 static bool kbd_write_hw(int target_level) {
@@ -607,31 +625,49 @@ static bool kbd_write_hw(int target_level) {
         return false;
     }
 
-    kbd_hw_state_t st;
-    if (!kbd_read_hw(&st)) {
+    if (g_csInitialized) {
+        EnterCriticalSection(&g_hwCs);
+    }
+
+    if (target_level > 0 && g_csInitialized &&
+        (InterlockedCompareExchange(&g_stopping, 0, 0) != 0 ||
+         InterlockedCompareExchange(&g_inSuspendFlag, 0, 0) != 0)) {
+        LeaveCriticalSection(&g_hwCs);
         return false;
     }
 
     HANDLE hDev = open_pm_driver();
     if (hDev == INVALID_HANDLE_VALUE) {
+        if (g_csInitialized) {
+            LeaveCriticalSection(&g_hwCs);
+        }
         return false;
     }
 
     bool ok = false;
-    uint32_t out_buf = 0;
-    if (st.is_mlcg) {
-        uint32_t arg = ((uint32_t)target_level & 0x0Fu)
-                     | ((st.thinklight & 0x1Fu) << 4)
-                     | ((st.cyclemode & 0x1Fu) << 10);
-        if (send_pm_ioctl(hDev, IOCTL_MLCS, arg, &out_buf)) {
-            ok = (((out_buf & 0x80000000u) >> 31) == 0u);
+    kbd_hw_state_t st;
+    if (kbd_read_hw_on_handle(hDev, &st)) {
+        if (st.max_level >= 1 && target_level > st.max_level) {
+            target_level = st.max_level;
         }
-    } else {
-        uint32_t arg = (uint32_t)target_level & 0xFFu;
-        ok = send_pm_ioctl(hDev, IOCTL_KBAS, arg, &out_buf);
+        uint32_t out_buf = 0;
+        if (st.is_mlcg) {
+            uint32_t arg = ((uint32_t)target_level & 0x0Fu)
+                         | ((st.thinklight & 0x1Fu) << 4)
+                         | ((st.cyclemode & 0x1Fu) << 10);
+            if (send_pm_ioctl(hDev, IOCTL_MLCS, arg, &out_buf)) {
+                ok = (((out_buf & 0x80000000u) >> 31) == 0u);
+            }
+        } else {
+            uint32_t arg = (uint32_t)target_level & 0xFFu;
+            ok = send_pm_ioctl(hDev, IOCTL_KBAS, arg, &out_buf);
+        }
     }
 
     CloseHandle(hDev);
+    if (g_csInitialized) {
+        LeaveCriticalSection(&g_hwCs);
+    }
     return ok;
 }
 
@@ -647,21 +683,43 @@ static bool is_optional_service_ready(const wchar_t *svc_name) {
         return true;
     }
 
-    bool ready = true;
-    BYTE cfgBuf[4096];
-    DWORD needed = 0;
-    if (QueryServiceConfigW(svc, (LPQUERY_SERVICE_CONFIGW)cfgBuf, sizeof(cfgBuf), &needed)) {
-        LPQUERY_SERVICE_CONFIGW cfg = (LPQUERY_SERVICE_CONFIGW)cfgBuf;
-        if (cfg->dwStartType == SERVICE_DISABLED) {
+    SERVICE_STATUS st;
+    if (QueryServiceStatus(svc, &st)) {
+        if (st.dwCurrentState == SERVICE_RUNNING) {
             CloseServiceHandle(svc);
             CloseServiceHandle(scm);
             return true;
         }
+        if (st.dwCurrentState == SERVICE_START_PENDING) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return false;
+        }
     }
 
-    SERVICE_STATUS st;
-    if (QueryServiceStatus(svc, &st)) {
-        ready = (st.dwCurrentState == SERVICE_RUNNING);
+    bool ready = true;
+    union {
+        QUERY_SERVICE_CONFIGW cfg;
+        BYTE raw[4096];
+    } cfgBuf;
+    DWORD needed = 0;
+    if (QueryServiceConfigW(svc, &cfgBuf.cfg, sizeof(cfgBuf), &needed)) {
+        if (cfgBuf.cfg.dwStartType != SERVICE_AUTO_START) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return true;
+        }
+        SERVICE_DELAYED_AUTO_START_INFO delayed;
+        memset(&delayed, 0, sizeof(delayed));
+        DWORD delayed_needed = 0;
+        if (QueryServiceConfig2W(svc, SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                                 (LPBYTE)&delayed, sizeof(delayed), &delayed_needed) &&
+            delayed.fDelayedAutostart) {
+            CloseServiceHandle(svc);
+            CloseServiceHandle(scm);
+            return true;
+        }
+        ready = false;
     }
 
     CloseServiceHandle(svc);
@@ -680,6 +738,27 @@ static ULONGLONG now_filetime_u64(void) {
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
     return filetime_to_u64(ft);
+}
+
+static ULONGLONG now_unbiased_ms(void) {
+    ULONGLONG unbiased = 0;
+    if (QueryUnbiasedInterruptTime(&unbiased)) {
+        return unbiased / 10000ULL;
+    }
+    return GetTickCount64();
+}
+
+static void wide_to_utf8(const wchar_t *src, char *dst, size_t dst_cap) {
+    if (!dst || dst_cap == 0) {
+        return;
+    }
+    dst[0] = '\0';
+    if (!src || src[0] == L'\0') {
+        return;
+    }
+    if (WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)dst_cap, NULL, NULL) <= 0) {
+        dst[0] = '\0';
+    }
 }
 
 static bool check_process_in_session(const wchar_t *exe_name, DWORD session_id, ULONGLONG *out_age_ms) {
@@ -816,7 +895,7 @@ static console_session_t get_console_session_state(bool allow_wait) {
                 }
             }
 
-            if (allow_wait && g_csInitialized) {
+            if (allow_wait && g_csInitialized && cs.user_name[0] != L'\0') {
                 EnterCriticalSection(&g_stateCs);
                 g_pendingLogonUnlock = 0;
                 LeaveCriticalSection(&g_stateCs);
@@ -862,45 +941,94 @@ static int query_ac_from_os(bool allow_wait) {
     return -1;
 }
 
-static bool wait_lenovo_subsystem_ready(DWORD timeout_ms) {
+static void refresh_power_setting_notifications(void) {
+    if (!g_svcStatusHandle) {
+        return;
+    }
+    HPOWERNOTIFY next_disp = RegisterPowerSettingNotification(
+        g_svcStatusHandle, &kGuidConsoleDisplayState, DEVICE_NOTIFY_SERVICE_HANDLE);
+    if (next_disp) {
+        if (g_powerNotifyDisplay) {
+            UnregisterPowerSettingNotification(g_powerNotifyDisplay);
+        }
+        g_powerNotifyDisplay = next_disp;
+    }
+    HPOWERNOTIFY next_lid = RegisterPowerSettingNotification(
+        g_svcStatusHandle, &kGuidLidSwitchStateChange, DEVICE_NOTIFY_SERVICE_HANDLE);
+    if (next_lid) {
+        if (g_powerNotifyLid) {
+            UnregisterPowerSettingNotification(g_powerNotifyLid);
+        }
+        g_powerNotifyLid = next_lid;
+    }
+}
+
+static bool wait_lenovo_subsystem_ready(DWORD timeout_ms, bool *out_suspended) {
     static bool s_bootSettled = false;
     ULONGLONG start = GetTickCount64();
     kbd_hw_state_t st;
     bool waited_for_spinup = false;
 
+    if (out_suspended) {
+        *out_suspended = false;
+    }
+
     if (g_csInitialized) {
         EnterCriticalSection(&g_stateCs);
         int in_suspend = g_inSuspend;
-        ULONGLONG suspend_ft = g_suspendFt;
+        ULONGLONG susp_tick = g_suspendTick;
+        ULONGLONG susp_unbiased = g_suspendUnbiasedMs;
         LeaveCriticalSection(&g_stateCs);
 
-        /* If we thawed from S3/S4 (>30 s wall-clock since PBT_APMSUSPEND) and woke before
-         * SCM delivered PBT_APMRESUMEAUTOMATIC, wait briefly for it (with auto-clear fallback). */
-        if (in_suspend != 0 && suspend_ft != 0) {
-            ULONGLONG now_ft = now_filetime_u64();
-            if (now_ft > suspend_ft && (now_ft - suspend_ft) > 300000000ULL) {
-                for (int w = 0; w < 15; w++) {
-                    if (!sleep_interruptible_ms(100)) {
-                        return false;
-                    }
-                    EnterCriticalSection(&g_stateCs);
-                    in_suspend = g_inSuspend;
-                    LeaveCriticalSection(&g_stateCs);
-                    if (in_suspend == 0) {
-                        break;
-                    }
+        if (in_suspend != 0) {
+            /* Measure actual S3/S4 sleep bias via monotonic GetTickCount64 vs unbiased interrupt time.
+             * Immune to NTP/clock jumps and slow (>30 s) hibernate flushes, and works for short sleeps. */
+            ULONGLONG tick_now = GetTickCount64();
+            ULONGLONG unbiased_now = now_unbiased_ms();
+            ULONGLONG wall_delta = (tick_now >= susp_tick) ? (tick_now - susp_tick) : 0ULL;
+            ULONGLONG active_delta = (unbiased_now >= susp_unbiased) ? (unbiased_now - susp_unbiased) : 0ULL;
+            ULONGLONG sleep_bias = (wall_delta > active_delta) ? (wall_delta - active_delta) : 0ULL;
+
+            if (sleep_bias < 500ULL) {
+                /* Still shutting down / entering suspend; avoid polling SCM or hardware. */
+                if (out_suspended) {
+                    *out_suspended = true;
                 }
-                if (in_suspend != 0) {
-                    EnterCriticalSection(&g_stateCs);
+                return false;
+            }
+
+            /* Thawed from S3/S4 before SCM delivered PBT_APMRESUMEAUTOMATIC: wait briefly with fallback. */
+            for (int w = 0; w < 15; w++) {
+                if (!sleep_interruptible_ms(100)) {
+                    return false;
+                }
+                EnterCriticalSection(&g_stateCs);
+                in_suspend = g_inSuspend;
+                LeaveCriticalSection(&g_stateCs);
+                if (in_suspend == 0) {
+                    break;
+                }
+            }
+            if (in_suspend != 0) {
+                EnterCriticalSection(&g_stateCs);
+                if (g_inSuspend != 0 && g_suspendTick == susp_tick) {
                     g_inSuspend = 0;
-                    LeaveCriticalSection(&g_stateCs);
+                    InterlockedExchange(&g_inSuspendFlag, 0);
+                    g_refreshPowerSettings = 1;
                 }
+                LeaveCriticalSection(&g_stateCs);
             }
         }
 
         EnterCriticalSection(&g_stateCs);
+        bool do_refresh = (g_refreshPowerSettings != 0);
+        g_refreshPowerSettings = 0;
         ULONGLONG resume_tick = g_lastResumeTick;
         LeaveCriticalSection(&g_stateCs);
+
+        if (do_refresh) {
+            refresh_power_setting_notifications();
+        }
 
         if (resume_tick != 0) {
             ULONGLONG now = GetTickCount64();
@@ -915,7 +1043,8 @@ static bool wait_lenovo_subsystem_ready(DWORD timeout_ms) {
     while (InterlockedCompareExchange(&g_stopping, 0, 0) == 0) {
         bool pm_ready = is_optional_service_ready(L"IBMPMSVC");
         bool hk_ready = is_optional_service_ready(L"TPHKLOAD");
-        if (pm_ready && hk_ready && kbd_read_hw(&st) && st.max_level >= 1) {
+        bool hw_ready = (kbd_read_hw(&st) && st.max_level >= 1);
+        if (pm_ready && hk_ready && hw_ready) {
             bool early_boot = (!s_bootSettled && GetTickCount64() < 30000ULL);
             s_bootSettled = true;
             if (waited_for_spinup || early_boot) {
@@ -932,6 +1061,12 @@ static bool wait_lenovo_subsystem_ready(DWORD timeout_ms) {
         }
 
         if (GetTickCount64() - start >= (ULONGLONG)timeout_ms) {
+            if (hw_ready) {
+                s_bootSettled = true;
+                write_log("WARN", "Timed out after %lu ms waiting for optional services (IBMPMSVC=%d, TPHKLOAD=%d); hardware is ready (MaxLevel=%d), proceeding.",
+                          timeout_ms, pm_ready ? 1 : 0, hk_ready ? 1 : 0, st.max_level);
+                return true;
+            }
             write_log("WARN", "Timed out after %lu ms waiting for Lenovo subsystem (IBMPMSVC=%d, TPHKLOAD=%d).",
                       timeout_ms, pm_ready ? 1 : 0, hk_ready ? 1 : 0);
             return false;
@@ -1032,15 +1167,57 @@ static bool evaluate_schedule(const service_config_t *cfg, DWORD *out_wait_ms) {
 
     if (out_wait_ms) {
         int target_min = active ? cfg->active_end_min : cfg->active_start_min;
-        uint32_t now_ms =
-            ((uint32_t)st.wHour * 3600u + (uint32_t)st.wMinute * 60u + (uint32_t)st.wSecond) * 1000u +
-            (uint32_t)st.wMilliseconds;
-        uint32_t target_ms = (uint32_t)target_min * 60000u;
-        uint32_t delta_ms = (target_ms > now_ms)
-                          ? (target_ms - now_ms)
-                          : ((86400000u - now_ms) + target_ms);
-        /* +250 ms cushion so wakeup lands cleanly past HH:MM:00.000 */
-        *out_wait_ms = (DWORD)(delta_ms + 250u);
+        bool computed_utc = false;
+        DWORD utc_delta_ms = 0;
+
+        /* Compute exact UTC delta across DST transitions using local calendar date */
+        SYSTEMTIME target_local = st;
+        if (target_min <= now_min || target_min >= 1440) {
+            SYSTEMTIME noon = { st.wYear, st.wMonth, 0, st.wDay, 12, 0, 0, 0 };
+            FILETIME ft_noon;
+            if (SystemTimeToFileTime(&noon, &ft_noon)) {
+                ULONGLONG t = filetime_to_u64(ft_noon) + 86400ULL * 10000000ULL;
+                ULARGE_INTEGER ui;
+                ui.QuadPart = t;
+                FILETIME ft_next = { ui.LowPart, ui.HighPart };
+                FileTimeToSystemTime(&ft_next, &target_local);
+            }
+        }
+        int wrapped_min = target_min % 1440;
+        target_local.wHour = (WORD)(wrapped_min / 60);
+        target_local.wMinute = (WORD)(wrapped_min % 60);
+        target_local.wSecond = 0;
+        target_local.wMilliseconds = 0;
+
+        SYSTEMTIME target_utc;
+        FILETIME ft_target;
+        if (TzSpecificLocalTimeToSystemTime(NULL, &target_local, &target_utc) &&
+            SystemTimeToFileTime(&target_utc, &ft_target)) {
+            ULONGLONG now_ft = now_filetime_u64();
+            ULONGLONG target_ft = filetime_to_u64(ft_target);
+            if (target_ft > now_ft) {
+                ULONGLONG diff_ms = (target_ft - now_ft) / 10000ULL;
+                if (diff_ms <= 172800000ULL) {
+                    utc_delta_ms = (DWORD)diff_ms;
+                    computed_utc = true;
+                }
+            }
+        }
+
+        if (computed_utc) {
+            *out_wait_ms = utc_delta_ms + 250u;
+        } else {
+            uint32_t sec = (st.wSecond < 60u) ? (uint32_t)st.wSecond : 59u;
+            uint32_t now_ms =
+                ((uint32_t)st.wHour * 3600u + (uint32_t)st.wMinute * 60u + sec) * 1000u +
+                (uint32_t)st.wMilliseconds;
+            uint32_t target_ms = (uint32_t)target_min * 60000u;
+            uint32_t delta_ms = (target_ms > now_ms)
+                              ? (target_ms - now_ms)
+                              : ((86400000u - now_ms) + target_ms);
+            /* +250 ms cushion so wakeup lands cleanly past HH:MM:00.000 */
+            *out_wait_ms = (DWORD)(delta_ms + 250u);
+        }
     }
     return active;
 }
@@ -1130,7 +1307,11 @@ static DWORD sync_backlight_once(void) {
         }
     }
 
-    if (!wait_lenovo_subsystem_ready(15000)) {
+    bool still_suspended = false;
+    if (!wait_lenovo_subsystem_ready(15000, &still_suspended)) {
+        if (still_suspended) {
+            return INFINITE;
+        }
         DWORD fallback_wait = INFINITE;
         (void)evaluate_schedule(&s_cfg, &fallback_wait);
         return fallback_wait;
@@ -1201,10 +1382,10 @@ static DWORD sync_backlight_once(void) {
     bool recent_edge_ok = false;
     if (target > 0 && need_on_edge) {
         EnterCriticalSection(&g_stateCs);
-        ULONGLONG edge_ft = g_lastEdgeSyncFt;
+        ULONGLONG edge_tick = g_lastEdgeSyncTick;
         LeaveCriticalSection(&g_stateCs);
-        ULONGLONG now_ft = now_filetime_u64();
-        if (edge_ft != 0 && now_ft >= edge_ft && (now_ft - edge_ft) < 50000000ULL) {
+        ULONGLONG now_tick = GetTickCount64();
+        if (edge_tick != 0 && now_tick >= edge_tick && (now_tick - edge_tick) < 5000ULL) {
             recent_edge_ok = true;
         }
     }
@@ -1212,7 +1393,7 @@ static DWORD sync_backlight_once(void) {
     if (hw.current_level == target && (target == 0 || !need_on_edge || recent_edge_ok)) {
         if (target == 0) {
             EnterCriticalSection(&g_stateCs);
-            g_lastEdgeSyncFt = 0;
+            g_lastEdgeSyncTick = 0;
             LeaveCriticalSection(&g_stateCs);
         } else if (recent_edge_ok) {
             s_syncedOnGen = cur_gen;
@@ -1229,10 +1410,7 @@ static DWORD sync_backlight_once(void) {
     }
 
     char user_utf8[256];
-    user_utf8[0] = '\0';
-    if (WideCharToMultiByte(CP_UTF8, 0, sess.user_name, -1, user_utf8, sizeof(user_utf8), NULL, NULL) <= 0) {
-        user_utf8[0] = '\0';
-    }
+    wide_to_utf8(sess.user_name, user_utf8, sizeof(user_utf8));
     write_log("INFO", "Transitioning %d -> %d (AC=%d, Disp=%d, Lid=%d, Sched=%d, Sid=%lu, Unlocked=%d, User='%s', NeedEdge=%d).",
               hw.current_level, target, ac_online, disp_on, lid_open, in_sched ? 1 : 0, sess.session_id,
               sess.is_unlocked ? 1 : 0, user_utf8, need_on_edge ? 1 : 0);
@@ -1257,13 +1435,14 @@ static DWORD sync_backlight_once(void) {
         if (target > 0) {
             s_syncedOnGen = cur_gen;
             if (use_edge && g_edgeInvalidateGen == inv_before) {
-                g_lastEdgeSyncFt = now_filetime_u64();
+                g_lastEdgeSyncTick = GetTickCount64();
             }
         } else {
-            g_lastEdgeSyncFt = 0;
+            g_lastEdgeSyncTick = 0;
         }
         LeaveCriticalSection(&g_stateCs);
-    } else {
+    } else if (InterlockedCompareExchange(&g_stopping, 0, 0) == 0 &&
+               InterlockedCompareExchange(&g_inSuspendFlag, 0, 0) == 0) {
         write_log("ERROR", "Failed to apply backlight target %d.", target);
     }
 
@@ -1308,6 +1487,17 @@ static DWORD WINAPI worker_thread_proc(LPVOID lpParam) {
 
 static void report_service_status(DWORD current_state, DWORD win32_exit_code, DWORD wait_hint_ms) {
     static DWORD checkpoint = 1;
+
+    if (g_csInitialized) {
+        EnterCriticalSection(&g_statusCs);
+    }
+    if (g_reportedStopped) {
+        if (g_csInitialized) {
+            LeaveCriticalSection(&g_statusCs);
+        }
+        return;
+    }
+
     g_svcStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
     g_svcStatus.dwCurrentState = current_state;
     g_svcStatus.dwWin32ExitCode = win32_exit_code;
@@ -1324,7 +1514,8 @@ static void report_service_status(DWORD current_state, DWORD win32_exit_code, DW
             SERVICE_ACCEPT_SHUTDOWN |
             SERVICE_ACCEPT_POWEREVENT |
             SERVICE_ACCEPT_SESSIONCHANGE |
-            SERVICE_ACCEPT_PARAMCHANGE;
+            SERVICE_ACCEPT_PARAMCHANGE |
+            SERVICE_ACCEPT_TIMECHANGE;
     }
 
     if (current_state == SERVICE_RUNNING || current_state == SERVICE_STOPPED) {
@@ -1333,8 +1524,15 @@ static void report_service_status(DWORD current_state, DWORD win32_exit_code, DW
         g_svcStatus.dwCheckPoint = checkpoint++;
     }
 
+    if (current_state == SERVICE_STOPPED) {
+        g_reportedStopped = true;
+    }
+
     if (g_svcStatusHandle) {
         SetServiceStatus(g_svcStatusHandle, &g_svcStatus);
+    }
+    if (g_csInitialized) {
+        LeaveCriticalSection(&g_statusCs);
     }
 }
 
@@ -1345,12 +1543,18 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
         case SERVICE_CONTROL_INTERROGATE:
             return NO_ERROR;
 
+        case SERVICE_CONTROL_TIMECHANGE:
+            EnterCriticalSection(&g_stateCs);
+            if (g_wakeEvent) SetEvent(g_wakeEvent);
+            LeaveCriticalSection(&g_stateCs);
+            return NO_ERROR;
+
         case SERVICE_CONTROL_PARAMCHANGE:
             EnterCriticalSection(&g_stateCs);
             g_reloadConfig = 1;
             g_epochGen++;
             g_edgeInvalidateGen++;
-            g_lastEdgeSyncFt = 0;
+            g_lastEdgeSyncTick = 0;
             if (g_wakeEvent) SetEvent(g_wakeEvent);
             LeaveCriticalSection(&g_stateCs);
             return NO_ERROR;
@@ -1374,6 +1578,13 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
             return NO_ERROR;
 
         case SERVICE_CONTROL_SESSIONCHANGE:
+            if (dwEventType != WTS_CONSOLE_CONNECT && lpEventData != NULL) {
+                const WTSSESSION_NOTIFICATION *sn = (const WTSSESSION_NOTIFICATION *)lpEventData;
+                DWORD active_sid = WTSGetActiveConsoleSessionId();
+                if (active_sid != 0xFFFFFFFFu && sn->dwSessionId != active_sid) {
+                    return NO_ERROR;
+                }
+            }
             EnterCriticalSection(&g_stateCs);
             if (dwEventType == WTS_SESSION_LOGON) {
                 g_checkHotkeyClient = 1;
@@ -1403,10 +1614,12 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
             if (dwEventType == PBT_APMSUSPEND) {
                 EnterCriticalSection(&g_stateCs);
                 g_inSuspend = 1;
-                g_suspendFt = now_filetime_u64();
+                InterlockedExchange(&g_inSuspendFlag, 1);
+                g_suspendTick = GetTickCount64();
+                g_suspendUnbiasedMs = now_unbiased_ms();
                 g_epochGen++;
                 g_edgeInvalidateGen++;
-                g_lastEdgeSyncFt = 0;
+                g_lastEdgeSyncTick = 0;
                 LeaveCriticalSection(&g_stateCs);
                 if (InterlockedCompareExchange(&g_offOnShutdown, 1, 1) != 0 ||
                     InterlockedCompareExchange(&g_offOnDisplayOff, 1, 1) != 0) {
@@ -1419,6 +1632,8 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
                        dwEventType == PBT_APMRESUMECRITICAL) {
                 EnterCriticalSection(&g_stateCs);
                 g_inSuspend = 0;
+                InterlockedExchange(&g_inSuspendFlag, 0);
+                g_refreshPowerSettings = 1;
                 if (dwEventType == PBT_APMRESUMEAUTOMATIC || dwEventType == PBT_APMRESUMECRITICAL) {
                     g_lastResumeTick = GetTickCount64();
                     g_epochGen++;
@@ -1426,9 +1641,20 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
                 if (g_wakeEvent) SetEvent(g_wakeEvent);
                 LeaveCriticalSection(&g_stateCs);
             } else if (dwEventType == PBT_APMPOWERSTATUSCHANGE) {
+                SYSTEM_POWER_STATUS sps;
+                int live_ac = -1;
+                if (GetSystemPowerStatus(&sps)) {
+                    if (sps.ACLineStatus == 1) live_ac = 1;
+                    else if (sps.ACLineStatus == 0) live_ac = 0;
+                }
                 EnterCriticalSection(&g_stateCs);
-                g_acFromNotification = -1;
-                if (g_wakeEvent) SetEvent(g_wakeEvent);
+                bool need_wake = (g_powerNotifyAcDc == NULL) ||
+                                 (live_ac == -1) ||
+                                 (g_acFromNotification != live_ac);
+                if (need_wake) {
+                    g_acFromNotification = live_ac;
+                    if (g_wakeEvent) SetEvent(g_wakeEvent);
+                }
                 LeaveCriticalSection(&g_stateCs);
             } else if (dwEventType == PBT_POWERSETTINGCHANGE && lpEventData != NULL) {
                 const POWERBROADCAST_SETTING *pbs = (const POWERBROADCAST_SETTING *)lpEventData;
@@ -1448,7 +1674,7 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
                         if (val == 0u) {
                             g_displayOn = 0;
                             g_edgeInvalidateGen++;
-                            g_lastEdgeSyncFt = 0;
+                            g_lastEdgeSyncTick = 0;
                             if (track_disp) {
                                 g_epochGen++;
                             }
@@ -1465,7 +1691,7 @@ static DWORD WINAPI service_ctrl_handler(DWORD dwControl, DWORD dwEventType, LPV
                         if (val == 0u) {
                             g_lidOpen = 0;
                             g_edgeInvalidateGen++;
-                            g_lastEdgeSyncFt = 0;
+                            g_lastEdgeSyncTick = 0;
                             g_epochGen++;
                         } else {
                             g_lidOpen = 1;
@@ -1499,6 +1725,9 @@ static void WINAPI service_main(DWORD argc, LPWSTR *argv) {
 
     InitializeCriticalSection(&g_stateCs);
     InitializeCriticalSection(&g_logCs);
+    InitializeCriticalSection(&g_hwCs);
+    InitializeCriticalSection(&g_statusCs);
+    g_reportedStopped = false;
     g_csInitialized = true;
 
     g_svcStatusHandle = RegisterServiceCtrlHandlerExW(SERVICE_NAMEW, service_ctrl_handler, NULL);
@@ -1582,8 +1811,10 @@ static const char *svc_state_name(DWORD state) {
 }
 
 static void print_config_summary(const service_config_t *cfg) {
-    printf("Config (%ls): %s",
-           g_configPath,
+    char cfg_path_utf8[MAX_PATH * 3];
+    wide_to_utf8(g_configPath, cfg_path_utf8, sizeof(cfg_path_utf8));
+    printf("Config (%s): %s",
+           cfg_path_utf8,
            cfg->file_loaded ? "Loaded" : "Defaults (config.ini not found)");
     if (cfg->invalid_lines > 0) {
         printf(" [%d invalid line(s) ignored]", cfg->invalid_lines);
@@ -1625,13 +1856,15 @@ static int cmd_status(void) {
     printf("Power: AC=%s\n", (ac == 1) ? "Online" : (ac == 0 ? "Battery" : "Unknown"));
 
     console_session_t sess = get_console_session_state(false);
-    printf("Console Session: HasConsole=%s SessionId=%lu State=%d Flags=0x%lX Unlocked=%s User='%ls'\n",
+    char user_utf8[256];
+    wide_to_utf8(sess.user_name, user_utf8, sizeof(user_utf8));
+    printf("Console Session: HasConsole=%s SessionId=%lu State=%d Flags=0x%lX Unlocked=%s User='%s'\n",
            sess.has_console ? "Yes" : "No",
            sess.session_id,
            sess.session_state,
            sess.session_flags,
            sess.is_unlocked ? "Yes" : "No",
-           sess.user_name);
+           user_utf8);
 
     const char *svc_status_str = "NotInstalled/Inaccessible";
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
@@ -1669,6 +1902,12 @@ static int cmd_set(int level) {
         return 2;
     }
 
+    kbd_hw_state_t hw;
+    if (kbd_read_hw(&hw) && hw.max_level >= 1 && level > hw.max_level) {
+        printf("Clamping requested level %d to hardware max level %d.\n", level, hw.max_level);
+        level = hw.max_level;
+    }
+
     if (!apply_level_verified(level, level > 0)) {
         fprintf(stderr, "Failed to set backlight level %d (ensure Administrator privileges).\n", level);
         return 1;
@@ -1682,8 +1921,10 @@ static int cmd_reload(void) {
     service_config_t cfg;
     load_config(&cfg);
     if (cfg.invalid_lines > 0) {
-        fprintf(stderr, "Warning: %d unrecognized or invalid line(s) in %ls will use defaults.\n",
-                cfg.invalid_lines, g_configPath);
+        char cfg_path_utf8[MAX_PATH * 3];
+        wide_to_utf8(g_configPath, cfg_path_utf8, sizeof(cfg_path_utf8));
+        fprintf(stderr, "Warning: %d unrecognized or invalid line(s) in %s will use defaults.\n",
+                cfg.invalid_lines, cfg_path_utf8);
     }
 
     SC_HANDLE scm = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
@@ -1753,7 +1994,9 @@ int main(void) {
                 wchar_t *end = NULL;
                 long val = wcstol(argv[2], &end, 10);
                 if (end == argv[2] || *end != L'\0' || val < 0 || val > 2) {
-                    fprintf(stderr, "Invalid level '%ls'. Expected 0, 1, or 2.\n", argv[2]);
+                    char arg_utf8[128];
+                    wide_to_utf8(argv[2], arg_utf8, sizeof(arg_utf8));
+                    fprintf(stderr, "Invalid level '%s'. Expected 0, 1, or 2.\n", arg_utf8);
                     rc = 2;
                 } else {
                     rc = cmd_set((int)val);
@@ -1763,7 +2006,9 @@ int main(void) {
             print_usage();
             rc = 0;
         } else {
-            fprintf(stderr, "Unknown argument: %ls\n\n", argv[1]);
+            char arg_utf8[128];
+            wide_to_utf8(argv[1], arg_utf8, sizeof(arg_utf8));
+            fprintf(stderr, "Unknown argument: %s\n\n", arg_utf8);
             print_usage();
             rc = 2;
         }

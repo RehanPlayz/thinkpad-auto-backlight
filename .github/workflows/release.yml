@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-windows-x64:
@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Setup Zig
         uses: mlugg/setup-zig@v2
@@ -27,9 +29,21 @@ jobs:
         run: |
           ./Manage-ThinkPadBacklightService.ps1 -Action Rebuild
 
-      - name: Smoke test CLI
+      - name: Smoke test CLI and PowerShell script
         shell: pwsh
         run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path './Manage-ThinkPadBacklightService.ps1').Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.ToString() }
+            exit 1
+          }
           ./thinkpad_backlight_svc.exe --help
           ./thinkpad_backlight_svc.exe --status
 
@@ -55,7 +69,11 @@ jobs:
             $h = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $(Split-Path -Path $file -Leaf)"
           }
-          [System.IO.File]::WriteAllLines((Join-Path $PWD 'dist\SHA256SUMS.txt'), $sums)
+          [System.IO.File]::WriteAllText(
+            (Join-Path $PWD 'dist\SHA256SUMS.txt'),
+            (($sums -join "`n") + "`n"),
+            [System.Text.UTF8Encoding]::new($false)
+          )
           Get-Content (Join-Path $PWD 'dist\SHA256SUMS.txt')
 
       - name: Upload workflow artifacts
@@ -69,14 +87,28 @@ jobs:
             Manage-ThinkPadBacklightService.ps1
             config.example.ini
 
+  release:
+    needs: build-windows-x64
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: thinkpad-auto-backlight-windows-x64
+          path: release-assets
+
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
-            dist/*.zip
-            dist/SHA256SUMS.txt
-            thinkpad_backlight_svc.exe
-            Manage-ThinkPadBacklightService.ps1
-            config.example.ini
+            release-assets/dist/*.zip
+            release-assets/dist/SHA256SUMS.txt
+            release-assets/thinkpad_backlight_svc.exe
+            release-assets/Manage-ThinkPadBacklightService.ps1
+            release-assets/config.example.ini

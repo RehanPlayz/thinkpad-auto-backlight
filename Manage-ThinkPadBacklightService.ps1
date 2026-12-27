@@ -26,6 +26,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+if ($InstallDir -match '^\\\\') {
+    throw "Refusing to use UNC or device path '$InstallDir' as -InstallDir. Specify a local directory (e.g., C:\ProgramData\ThinkPadBacklight)."
+}
+$InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir).TrimEnd('\')
+
 $ServiceName = 'ThinkPadBacklightSvc'
 $ServiceDisplayName = 'ThinkPad Auto Keyboard Backlight'
 $ServiceDescription = 'Event-driven service controlling ThinkPad keyboard backlight via \\.\IBMPmDrv on AC/battery, display power, session lock/unlock, and boot/wake transitions.'
@@ -45,22 +50,27 @@ function Assert-Elevated {
 }
 
 function Find-Compiler {
-    $zig = Get-Command 'zig' -ErrorAction SilentlyContinue
+    $zig = Get-Command 'zig' -CommandType Application -ErrorAction SilentlyContinue
     if ($zig) {
         return [PSCustomObject]@{ Kind = 'zig'; Path = $zig.Source }
     }
 
-    $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
-    if (Test-Path -LiteralPath $wingetRoot) {
-        $zigPkg = Get-ChildItem -LiteralPath $wingetRoot -Filter 'zig.exe' -Recurse -ErrorAction SilentlyContinue |
-            Select-Object -First 1 -ExpandProperty FullName
-        if ($zigPkg) {
-            return [PSCustomObject]@{ Kind = 'zig'; Path = $zigPkg }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $wingetRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+        if (Test-Path -LiteralPath $wingetRoot) {
+            $zigDirs = Get-ChildItem -LiteralPath $wingetRoot -Directory -Filter 'zig.*' -ErrorAction SilentlyContinue
+            foreach ($dir in $zigDirs) {
+                $zigPkg = Get-ChildItem -LiteralPath $dir.FullName -Filter 'zig.exe' -Recurse -ErrorAction SilentlyContinue |
+                    Select-Object -First 1 -ExpandProperty FullName
+                if ($zigPkg) {
+                    return [PSCustomObject]@{ Kind = 'zig'; Path = $zigPkg }
+                }
+            }
         }
     }
 
     foreach ($ccName in @('clang', 'gcc')) {
-        $cc = Get-Command $ccName -ErrorAction SilentlyContinue
+        $cc = Get-Command $ccName -CommandType Application -ErrorAction SilentlyContinue
         if ($cc) {
             return [PSCustomObject]@{ Kind = $ccName; Path = $cc.Source }
         }
@@ -87,11 +97,13 @@ function Invoke-Build {
     $compiler = Find-Compiler
     Write-Host "Compiling thinkpad_backlight_svc.c with $($compiler.Path)..."
 
-    $commonFlags = @('-std=c11', '-O2', '-s', '-Wall', '-Wextra', '-Werror')
+    $commonFlags = @('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror')
     $libs = @('-lwtsapi32', '-ladvapi32', '-luser32', '-lshell32', '-lkernel32')
 
     if ($compiler.Kind -eq 'zig') {
-        & $compiler.Path cc @commonFlags -target x86_64-windows-gnu $LocalSource -o $LocalExe @libs
+        & $compiler.Path cc @commonFlags -s -target x86_64-windows-gnu $LocalSource -o $LocalExe @libs
+    } elseif ($compiler.Kind -eq 'gcc') {
+        & $compiler.Path @commonFlags -s $LocalSource -o $LocalExe @libs
     } else {
         & $compiler.Path @commonFlags $LocalSource -o $LocalExe @libs
     }
@@ -128,6 +140,10 @@ function Invoke-Sc {
 function Assert-SafeInstallDirectory {
     param([Parameter(Mandatory)][string]$Path)
 
+    if ($Path -match '^\\\\') {
+        throw "Refusing to use UNC or device path '$Path' as -InstallDir. Specify a local directory (e.g., C:\ProgramData\ThinkPadBacklight)."
+    }
+
     $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
     $usersParent = if ($env:USERPROFILE) { Split-Path -Path $env:USERPROFILE -Parent } else { $null }
     $protectedRoots = @(
@@ -144,12 +160,30 @@ function Assert-SafeInstallDirectory {
         throw "Refusing to use top-level system directory '$fullPath' as -InstallDir. Specify a dedicated subdirectory (e.g., C:\ProgramData\ThinkPadBacklight)."
     }
 
+    # Walk ancestor directories to ensure no parent component is a reparse point (junction/symlink)
+    $cursor = Split-Path -Path $fullPath -Parent
+    while ($cursor -and $cursor.Length -gt 3) {
+        if (Test-Path -LiteralPath $cursor) {
+            $ancestorItem = Get-Item -LiteralPath $cursor -Force
+            if (($ancestorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+                throw "Refusing to use install path with reparse point ancestor '$cursor'."
+            }
+        }
+        $nextCursor = Split-Path -Path $cursor -Parent
+        if ($nextCursor -eq $cursor) { break }
+        $cursor = $nextCursor
+    }
+
     if (Test-Path -LiteralPath $fullPath) {
         $dirItem = Get-Item -LiteralPath $fullPath -Force
+        if (-not $dirItem.PSIsContainer) {
+            throw "Refusing to use existing file '$fullPath' as -InstallDir."
+        }
         if (($dirItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
             throw "Refusing to use reparse point (symlink/junction) '$fullPath' as -InstallDir."
         }
-        foreach ($child in (Get-ChildItem -LiteralPath $fullPath -Force -Recurse -ErrorAction SilentlyContinue)) {
+        # Fail closed on access errors so unreadable subdirectories cannot hide nested symlinks
+        foreach ($child in (Get-ChildItem -LiteralPath $fullPath -Force -Recurse -ErrorAction Stop)) {
             if (($child.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
                 throw "Refusing to modify directory containing reparse point '$($child.FullName)'."
             }
@@ -161,7 +195,10 @@ function Lock-InstallDirectoryAcl {
     param([Parameter(Mandatory)][string]$Path)
 
     $fullPath = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
-    & takeown.exe /F $fullPath /R /A | Out-Null
+    & takeown.exe /F $fullPath /R /A /SKIPSL | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        throw "takeown.exe failed on '$fullPath' with exit code $LASTEXITCODE."
+    }
 
     $systemSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-18')
     $adminsSid = [System.Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
@@ -246,6 +283,13 @@ switch ($Action) {
         Assert-SafeInstallDirectory -Path $InstallDir
 
         $installedExe = Join-Path $InstallDir 'thinkpad_backlight_svc.exe'
+        $srcNorm = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
+        $dstNorm = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+
+        # Build before stopping the live service when building from a separate source folder
+        if (($srcNorm -ne $dstNorm) -and (Test-BuildNeeded)) {
+            Invoke-Build
+        }
 
         $existingSvc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
         if ($existingSvc -and $existingSvc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
@@ -254,17 +298,23 @@ switch ($Action) {
             $existingSvc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(10))
         }
 
-        if (Test-BuildNeeded) {
+        if (($srcNorm -eq $dstNorm) -and (Test-BuildNeeded)) {
             Invoke-Build
         }
 
+        # Re-verify and lock immediately before copying files to close TOCTOU windows
+        Assert-SafeInstallDirectory -Path $InstallDir
         if (-not (Test-Path -LiteralPath $InstallDir)) {
             New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
         }
         Lock-InstallDirectoryAcl -Path $InstallDir
+        Assert-SafeInstallDirectory -Path $InstallDir
 
-        $srcNorm = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
-        $dstNorm = [System.IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+        $unexpectedDlls = @(Get-ChildItem -LiteralPath $InstallDir -Filter '*.dll' -Recurse -Force -ErrorAction Stop)
+        if ($unexpectedDlls.Count -gt 0) {
+            throw "Refusing to install/start SYSTEM service with unexpected DLL(s) present in '$InstallDir': $($unexpectedDlls.FullName -join ', ')"
+        }
+
         if ($srcNorm -ne $dstNorm) {
             Copy-Item -LiteralPath $LocalExe -Destination $installedExe -Force
             if (Test-Path -LiteralPath $LocalSource) {
@@ -343,8 +393,12 @@ switch ($Action) {
             }
             $remaining = Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue
             if (-not $remaining) {
-                Remove-Item -LiteralPath $InstallDir -Force
-                Write-Host "Removed empty directory $InstallDir"
+                try {
+                    Remove-Item -LiteralPath $InstallDir -Force
+                    Write-Host "Removed empty directory $InstallDir"
+                } catch {
+                    Write-Warning "Could not remove empty directory '$InstallDir' (it may be your current working directory): $($_.Exception.Message)"
+                }
             }
         }
     }
@@ -352,7 +406,7 @@ switch ($Action) {
     'Status' {
         $svc = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
         if ($svc) {
-            $svc | Select-Object Name, DisplayName, Status, StartType | Format-Table -AutoSize
+            $svc | Select-Object Name, DisplayName, Status, StartType | Format-Table -AutoSize | Out-Host
         }
 
         $targetExe = Resolve-TargetExe
